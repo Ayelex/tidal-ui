@@ -4,6 +4,8 @@ import { sveltekit } from '@sveltejs/kit/vite';
 import { defineConfig, loadEnv } from 'vite';
 import { resolve } from 'node:path';
 
+const DEFAULT_DEV_PORT = 5174;
+
 export default defineConfig(({ mode }) => {
 	const env = loadEnv(mode, process.cwd(), '');
 	process.env = { ...process.env, ...env };
@@ -23,7 +25,7 @@ export default defineConfig(({ mode }) => {
 		server: {
 			watch: { usePolling: true },
 			host: '0.0.0.0',
-			port: Number.isFinite(parsedPort) ? parsedPort : undefined
+			port: Number.isFinite(parsedPort) ? parsedPort : DEFAULT_DEV_PORT
 		},
 		optimizeDeps: {
 			exclude: ['@ffmpeg/ffmpeg', '@ffmpeg/util']

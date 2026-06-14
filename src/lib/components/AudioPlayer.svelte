@@ -449,7 +449,7 @@
 	<ShareModal
 		open={isShareModalOpen}
 		type="track"
-		id={shareTrackId}
+		id={shareTrackId ?? ''}
 		title="Share track"
 		on:close={() => (isShareModalOpen = false)}
 	/>

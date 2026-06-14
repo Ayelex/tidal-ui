@@ -76,7 +76,7 @@ const parseExpiryFromUrl = (url: string): number | null => {
 		if (amzDate && amzExpires) {
 			const base = parseAmzDate(amzDate);
 			const seconds = Number(amzExpires);
-			if (Number.isFinite(base) && Number.isFinite(seconds)) {
+			if (base !== null && Number.isFinite(seconds)) {
 				return base + seconds * 1000;
 			}
 		}

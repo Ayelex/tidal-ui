@@ -12,6 +12,18 @@ import { audioTelemetry } from './telemetry';
 import { streamCache } from './streamCache';
 import { createMediaSessionBridge } from './mediaSession';
 import { createAudioElement, MockAudioElement, type AudioElementLike } from './mockAudio';
+import {
+	nextTransitionState,
+	type TransitionEvent,
+	type TransitionState
+} from './transition';
+import {
+	computeCrossfadeVolumes,
+	computeBaseVolume,
+	HI_RES_QUALITIES,
+	normalizeCrossfadeSeconds,
+	shouldStartCrossfade
+} from './crossfade';
 
 type ShakaPlayerInstance = {
 	load: (uri: string) => Promise<void>;
@@ -71,7 +83,23 @@ type CrossfadeState = {
 	rafId: number | null;
 };
 
-const hiResQualities = new Set<AudioQuality>(['HI_RES_LOSSLESS']);
+type PreparedNext = {
+	index: number;
+	track: Track;
+	preferredQuality: AudioQuality;
+	audio: AudioElementLike;
+	realAudio: HTMLAudioElement | null;
+	streamMeta: ActiveStreamMeta;
+	preparedAt: number;
+};
+
+type PreparedCrossfadeTrack = {
+	nextTrack: Track;
+	nextPreferredQuality: AudioQuality;
+	nextAudio: AudioElementLike;
+	nextRealAudio: HTMLAudioElement | null;
+	nextStreamMeta: ActiveStreamMeta;
+};
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
@@ -83,13 +111,33 @@ const RETRY_BACKOFF_MS = [0, 500, 1500];
 const PREFETCH_GUARD_MS = 15000;
 const PROBE_TIMEOUT_MS = 5000;
 const PREFETCH_RANGE_BYTES = 65535;
-const CROSSFADE_MAX_SECONDS = 12;
-const CROSSFADE_MIN_SECONDS = 0;
 const CROSSFADE_READY_TIMEOUT_MS = 4000;
 const PREFETCH_NEXT_COUNT = 15;
 const PREFETCH_HISTORY_COUNT = 10;
 const PREFETCH_RECENT_WARM_COUNT = 5;
 const PREFETCH_RESOLVE_ATTEMPTS = 3;
+const MANUAL_ACTION_REASONS = new Set([
+	'ui',
+	'user',
+	'media-session',
+	'queue',
+	'debug',
+	'external',
+	'index',
+	'queue-remove'
+]);
+const GESTURE_ACTION_REASONS = new Set([
+	...MANUAL_ACTION_REASONS,
+	'play',
+	'play-queue',
+	'toggle',
+	'set-volume',
+	'set-muted'
+]);
+const MANUAL_SKIP_SUPPRESS_MS = 2000;
+const SKIP_SPAM_WINDOW_MS = 1200;
+const SKIP_SPAM_THRESHOLD = 2;
+const SKIP_SPAM_BLOCK_MS = 5000;
 
 const SILENT_AUDIO_DATA_URI =
 	'data:audio/wav;base64,UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YSADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==';
@@ -180,6 +228,13 @@ export class AudioController {
 	private retryCount = 0;
 	private lastRetryAt = 0;
 	private activeStreamMeta: ActiveStreamMeta | null = null;
+	private audioContext: AudioContext | null = null;
+	private audioContextFailed = false;
+	private primaryGain: GainNode | null = null;
+	private secondaryGain: GainNode | null = null;
+	private primarySource: MediaElementAudioSourceNode | null = null;
+	private secondarySource: MediaElementAudioSourceNode | null = null;
+	private audioUnlocked = false;
 	private prefetchAbort: AbortController | null = null;
 	private prefetching = false;
 	private lastPrefetchAt = 0;
@@ -189,6 +244,13 @@ export class AudioController {
 	private crossfadePreparing = false;
 	private lastCrossfadeAttemptAt = 0;
 	private lastCrossfadeTrackId: number | null = null;
+	private lastManualActionAt = 0;
+	private manualSkipHistory: number[] = [];
+	private crossfadeBlockedUntil = 0;
+	private transitionState: TransitionState = 'IDLE';
+	private preparedNext: PreparedNext | null = null;
+	private prepareNextAbort: AbortController | null = null;
+	private prepareNextToken = 0;
 	private recentTracks: Track[] = [];
 	private lastSeekRequest: { time: number; reason: string; at: number } | null = null;
 	private lastSeekPrefetchAt = 0;
@@ -270,6 +332,239 @@ export class AudioController {
 		};
 	}
 
+	private resolvePlatformDetail() {
+		if (typeof navigator === 'undefined') {
+			return { platform: 'unknown', userAgent: 'unknown' };
+		}
+		const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+		return {
+			platform: nav.userAgentData?.platform ?? nav.platform ?? 'unknown',
+			userAgent: nav.userAgent ?? 'unknown'
+		};
+	}
+
+	private shouldUseWebAudioRouting() {
+		if (this.useMock || typeof window === 'undefined') {
+			return false;
+		}
+		const params = new URLSearchParams(window.location.search);
+		if (params.get('audioCors') === '1') {
+			return true;
+		}
+		try {
+			return window.localStorage.getItem('tidal-audio-cors') === '1';
+		} catch {
+			return false;
+		}
+	}
+
+	private ensureAudioContext(reason: string, allowCreate = false) {
+		if (this.audioContext || this.audioContextFailed || this.useMock) {
+			return;
+		}
+		if (!allowCreate) {
+			return;
+		}
+		if (!this.shouldUseWebAudioRouting()) {
+			return;
+		}
+		if (typeof window === 'undefined') {
+			return;
+		}
+		const AudioCtor =
+			window.AudioContext ||
+			(window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+		if (!AudioCtor || !this.realAudioPrimary || !this.realAudioSecondary) {
+			return;
+		}
+		try {
+			const context = new AudioCtor();
+			const primarySource = context.createMediaElementSource(this.realAudioPrimary);
+			const secondarySource = context.createMediaElementSource(this.realAudioSecondary);
+			const primaryGain = context.createGain();
+			const secondaryGain = context.createGain();
+			primarySource.connect(primaryGain);
+			secondarySource.connect(secondaryGain);
+			primaryGain.connect(context.destination);
+			secondaryGain.connect(context.destination);
+			this.audioContext = context;
+			this.primarySource = primarySource;
+			this.secondarySource = secondarySource;
+			this.primaryGain = primaryGain;
+			this.secondaryGain = secondaryGain;
+			this.audioPrimary.volume = 1;
+			this.audioSecondary.volume = 1;
+			if (audioTelemetry.enabled) {
+				audioTelemetry.logEvent('audio-context-init', createSnapshot(this.state, this.audio), {
+					reason,
+					state: context.state,
+					sampleRate: context.sampleRate,
+					...this.resolvePlatformDetail()
+				});
+			}
+			this.applyVolume();
+		} catch (error) {
+			this.audioContextFailed = true;
+			if (audioTelemetry.enabled) {
+				audioTelemetry.logEvent('audio-context-failed', createSnapshot(this.state, this.audio), {
+					reason,
+					message: error instanceof Error ? error.message : String(error),
+					...this.resolvePlatformDetail()
+				});
+			}
+		}
+	}
+
+	private async resumeAudioContext(reason: string) {
+		if (!this.audioContext) {
+			return;
+		}
+		if (this.audioContext.state !== 'suspended') {
+			this.audioUnlocked = true;
+			return;
+		}
+		try {
+			await this.audioContext.resume();
+			this.audioUnlocked = true;
+			if (audioTelemetry.enabled) {
+				audioTelemetry.logEvent('audio-context-resume', createSnapshot(this.state, this.audio), {
+					reason,
+					state: this.audioContext.state,
+					...this.resolvePlatformDetail()
+				});
+			}
+		} catch (error) {
+			if (audioTelemetry.enabled) {
+				audioTelemetry.logEvent('audio-context-resume-failed', createSnapshot(this.state, this.audio), {
+					reason,
+					message: error instanceof Error ? error.message : String(error),
+					...this.resolvePlatformDetail()
+				});
+			}
+		}
+	}
+
+	private gainFor(audio: AudioElementLike): GainNode | null {
+		if (!this.audioContext) {
+			return null;
+		}
+		if (audio === this.audioPrimary) {
+			return this.primaryGain;
+		}
+		if (audio === this.audioSecondary) {
+			return this.secondaryGain;
+		}
+		return null;
+	}
+
+	private setDeckOutput(audio: AudioElementLike, volume: number, muted: boolean) {
+		const clamped = clamp(volume, 0, 1);
+		const gainNode = this.gainFor(audio);
+		if (gainNode && this.audioContext) {
+			gainNode.gain.setValueAtTime(muted ? 0 : clamped, this.audioContext.currentTime);
+			if (audio.volume !== 1) {
+				audio.volume = 1;
+			}
+			audio.muted = muted;
+			return;
+		}
+		audio.volume = muted ? 0 : clamped;
+		audio.muted = muted;
+	}
+
+	private resetManualVolumes(reason: string) {
+		const volume = computeBaseVolume({
+			baseVolume: this.state.volume,
+			replayGainDb: this.state.replayGain
+		});
+		this.setDeckOutput(this.audio, volume, this.state.muted);
+		const inactive = this.getInactiveAudio().audio;
+		this.setDeckOutput(inactive, 0, true);
+		if (audioTelemetry.enabled) {
+			audioTelemetry.logEvent('volume-init', createSnapshot(this.state, this.audio), {
+				reason,
+				volume,
+				muted: this.state.muted,
+				replayGain: this.state.replayGain ?? null,
+				contextState: this.audioContext?.state ?? 'none'
+			});
+		}
+	}
+
+	private isManualActionReason(reason: string) {
+		return MANUAL_ACTION_REASONS.has(reason);
+	}
+
+	private isGestureReason(reason: string) {
+		return GESTURE_ACTION_REASONS.has(reason);
+	}
+
+	private recordManualSkip(reason: string) {
+		if (!this.isManualActionReason(reason)) {
+			return;
+		}
+		const now = Date.now();
+		this.lastManualActionAt = now;
+		this.manualSkipHistory = this.manualSkipHistory.filter(
+			(stamp) => now - stamp <= SKIP_SPAM_WINDOW_MS
+		);
+		this.manualSkipHistory.push(now);
+		if (this.manualSkipHistory.length >= SKIP_SPAM_THRESHOLD) {
+			this.crossfadeBlockedUntil = Math.max(this.crossfadeBlockedUntil, now + SKIP_SPAM_BLOCK_MS);
+			if (audioTelemetry.enabled) {
+				audioTelemetry.logEvent('crossfade-spam-block', createSnapshot(this.state, this.audio), {
+					reason,
+					skips: this.manualSkipHistory.length,
+					windowMs: SKIP_SPAM_WINDOW_MS,
+					blockMs: SKIP_SPAM_BLOCK_MS,
+					...this.resolvePlatformDetail()
+				});
+			}
+		}
+	}
+
+	private isCrossfadeSuppressed() {
+		const now = Date.now();
+		if (now < this.crossfadeBlockedUntil) {
+			return true;
+		}
+		if (now - this.lastManualActionAt < MANUAL_SKIP_SUPPRESS_MS) {
+			return true;
+		}
+		return false;
+	}
+
+	private advanceTransition(event: TransitionEvent, reason: string) {
+		const next = nextTransitionState(this.transitionState, event);
+		if (next === this.transitionState) {
+			return;
+		}
+		this.transitionState = next;
+		if (audioTelemetry.enabled) {
+			audioTelemetry.logEvent('transition', createSnapshot(this.state, this.audio), {
+				event,
+				reason,
+				state: next
+			});
+		}
+	}
+
+	private registerUserGesture(reason: string) {
+		if (!this.isGestureReason(reason)) {
+			return;
+		}
+		this.ensureAudioContext('gesture', true);
+		void this.resumeAudioContext('gesture');
+		void this.unlockAudioFromGesture();
+		if (audioTelemetry.enabled) {
+			audioTelemetry.logEvent('user-gesture', createSnapshot(this.state, this.audio), {
+				reason,
+				unlocked: this.audioUnlocked,
+				...this.resolvePlatformDetail()
+			});
+		}
+	}
+
 	private scheduleCommand(name: string, run: () => void | Promise<void>) {
 		const commandId = ++this.commandId;
 		this.commandQueue = this.commandQueue
@@ -303,40 +598,55 @@ export class AudioController {
 		if (typeof window === 'undefined') {
 			return;
 		}
+		if (this.state.isPlaying) {
+			return;
+		}
 		this.unlocking = true;
-		const previousSrc = this.audio.src;
-		const previousLoop = this.audio.loop;
-		const previousMuted = this.audio.muted;
-		const previousVolume = this.audio.volume;
-		const previousRate = this.audio.playbackRate;
+		const unlockElement = async (element: AudioElementLike) => {
+			const previousSrc = element.src;
+			const previousLoop = element.loop;
+			const previousMuted = element.muted;
+			const previousVolume = element.volume;
+			const previousRate = element.playbackRate;
+			try {
+				element.src = SILENT_AUDIO_DATA_URI;
+				element.loop = false;
+				element.muted = false;
+				element.volume = 0;
+				element.playbackRate = 1;
+				await element.play();
+				element.pause();
+			} finally {
+				if (element.src === SILENT_AUDIO_DATA_URI) {
+					element.pause();
+					element.src = previousSrc;
+					element.loop = previousLoop;
+					element.playbackRate = previousRate;
+					element.muted = previousMuted;
+					element.volume = previousVolume;
+					if (previousSrc) {
+						element.load();
+					}
+				} else {
+					element.loop = previousLoop;
+					element.playbackRate = previousRate;
+					element.muted = previousMuted;
+					element.volume = previousVolume;
+				}
+			}
+		};
 		try {
-			this.audio.src = SILENT_AUDIO_DATA_URI;
-			this.audio.loop = false;
-			this.audio.muted = false;
-			this.audio.volume = 0;
-			this.audio.playbackRate = 1;
-			await this.audio.play();
-			this.audio.pause();
+			await unlockElement(this.audioPrimary);
+			await unlockElement(this.audioSecondary);
 			this.unlocked = true;
+			if (audioTelemetry.enabled) {
+				audioTelemetry.logEvent('audio-unlock', createSnapshot(this.state, this.audio), {
+					...this.resolvePlatformDetail()
+				});
+			}
 		} catch {
 			// Ignore unlock failures; playback will request a user gesture.
 		} finally {
-			if (this.audio.src === SILENT_AUDIO_DATA_URI) {
-				this.audio.pause();
-				this.audio.src = previousSrc;
-				this.audio.loop = previousLoop;
-				this.audio.playbackRate = previousRate;
-				this.audio.muted = previousMuted;
-				this.audio.volume = previousVolume;
-				if (previousSrc) {
-					this.audio.load();
-				}
-			} else {
-				this.audio.loop = previousLoop;
-				this.audio.playbackRate = previousRate;
-				this.audio.muted = previousMuted;
-				this.audio.volume = previousVolume;
-			}
 			this.unlocking = false;
 			this.applyVolume();
 		}
@@ -503,6 +813,10 @@ export class AudioController {
 
 	getState() {
 		return this.state;
+	}
+
+	getTransitionState() {
+		return this.transitionState;
 	}
 
 	private attachListeners(target: AudioElementLike = this.audio) {
@@ -686,6 +1000,7 @@ export class AudioController {
 		}
 		this.markProgress();
 		this.setStatus('playing', 'playing');
+		this.advanceTransition('PLAY', 'playing');
 		this.dispatch({ type: 'SET_NEEDS_GESTURE', needsGesture: false });
 		this.retryCount = 0;
 		let latencyMs: number | null = null;
@@ -737,6 +1052,7 @@ export class AudioController {
 			allowRetry: true,
 			allowSlow: true
 		});
+		void this.prepareNextTrack('playing');
 		this.updateMediaSessionPlaybackState();
 	};
 
@@ -844,15 +1160,16 @@ export class AudioController {
 			audioTelemetry.logEvent('seeked', createSnapshot(this.state, this.audio));
 		}
 		this.updateMediaSessionPositionState(Date.now());
-		// Allow crossfade to retry immediately after a user seek near the end.
-		this.lastCrossfadeAttemptAt = 0;
-		this.lastCrossfadeTrackId = null;
-		if (Number.isFinite(currentTime)) {
-			this.maybeStartCrossfade(currentTime);
-		}
 		const seek = this.lastSeekRequest;
 		this.lastSeekRequest = null;
-		if (seek && this.isManualSeekReason(seek.reason)) {
+		const manualSeek = Boolean(seek && this.isManualSeekReason(seek.reason));
+		// Allow crossfade to retry immediately after non-manual seeks near the end.
+		this.lastCrossfadeAttemptAt = 0;
+		this.lastCrossfadeTrackId = null;
+		if (Number.isFinite(currentTime) && !manualSeek) {
+			this.maybeStartCrossfade(currentTime);
+		}
+		if (seek && manualSeek) {
 			const duration = this.audio.duration;
 			if (Number.isFinite(duration) && duration > 0 && Number.isFinite(currentTime)) {
 				const progress = currentTime / duration;
@@ -978,35 +1295,24 @@ export class AudioController {
 
 	private applyVolume() {
 		const base = clamp(this.state.volume, 0, 1);
-		const gain = this.state.replayGain ? Math.pow(10, this.state.replayGain / 20) : 1;
-		const volume = clamp(base * gain, 0, 1);
 		const muted = this.state.muted;
 		if (this.crossfade?.active) {
-			const nextGain = this.crossfade.nextReplayGain
-				? Math.pow(10, this.crossfade.nextReplayGain / 20)
-				: 1;
-			const nextVolume = clamp(base * nextGain, 0, 1);
-			const currentFade = clamp(1 - this.crossfade.progress, 0, 1);
-			const nextFade = clamp(this.crossfade.progress, 0, 1);
-			this.audio.volume = volume * currentFade;
-			this.audio.muted = muted;
-			this.crossfade.nextAudio.volume = nextVolume * nextFade;
-			this.crossfade.nextAudio.muted = muted;
+			const volumes = computeCrossfadeVolumes({
+				baseVolume: base,
+				currentReplayGainDb: this.state.replayGain,
+				nextReplayGainDb: this.crossfade.nextReplayGain,
+				progress: this.crossfade.progress
+			});
+			this.setDeckOutput(this.audio, volumes.current, muted);
+			this.setDeckOutput(this.crossfade.nextAudio, volumes.next, muted);
 			return;
 		}
-		this.audio.volume = volume;
-		this.audio.muted = muted;
-	}
-
-	private normalizeCrossfadeSeconds(value: number): number {
-		if (!Number.isFinite(value)) {
-			return 0;
-		}
-		return clamp(Math.round(value), CROSSFADE_MIN_SECONDS, CROSSFADE_MAX_SECONDS);
+		const volume = computeBaseVolume({ baseVolume: base, replayGainDb: this.state.replayGain });
+		this.setDeckOutput(this.audio, volume, muted);
 	}
 
 	private isManualSeekReason(reason: string) {
-		return ['ui', 'external', 'media-session', 'user', 'debug'].includes(reason);
+		return this.isManualActionReason(reason);
 	}
 
 	private resolveSeekPrefetchCount(progress: number) {
@@ -1528,7 +1834,7 @@ export class AudioController {
 			outcome === 'playing' || outcome === 'ready' || outcome === 'blocked';
 		let outcome: LoadOutcome | null = null;
 		try {
-			if (hiResQualities.has(effectiveQuality)) {
+			if (HI_RES_QUALITIES.has(effectiveQuality)) {
 				try {
 					outcome = await this.loadDashTrackWithOutcome(resolvedTrack as Track, token);
 				} catch (error) {
@@ -1585,7 +1891,7 @@ export class AudioController {
 
 	private normalizeQuality(track: Track, requested: AudioQuality): AudioQuality {
 		const trackBest = deriveTrackQuality(track);
-		if (hiResQualities.has(requested) && trackBest && !hiResQualities.has(trackBest)) {
+		if (HI_RES_QUALITIES.has(requested) && trackBest && !HI_RES_QUALITIES.has(trackBest)) {
 			return trackBest;
 		}
 		return requested;
@@ -1837,12 +2143,13 @@ export class AudioController {
 					await delayForAttempt(attempt);
 				}
 			}
-			if (!Number.isFinite(trackId)) {
+			if (trackId === null || !Number.isFinite(trackId)) {
 				continue;
 			}
+			const resolvedTrackId = trackId;
 			const preferred = resolvedTrack ? this.resolveQualityForPrefetch(resolvedTrack) : this.state.quality;
 			const effectiveQuality = resolvedTrack ? this.normalizeQuality(resolvedTrack, preferred) : preferred;
-			pushItem(trackId, effectiveQuality, warmAll || items.length === 0);
+			pushItem(resolvedTrackId, effectiveQuality, warmAll || items.length === 0);
 		}
 
 		const warmRecentCount = warmRecent ? PREFETCH_RECENT_WARM_COUNT : 0;
@@ -1910,7 +2217,7 @@ export class AudioController {
 							});
 						}
 						if (controller.signal.aborted) {
-							return;
+							return resolvedCount;
 						}
 						if (item.warm) {
 							await this.warmStreamUrl(
@@ -1951,29 +2258,229 @@ export class AudioController {
 		return resolvedCount;
 	}
 
+	private clearPreparedNext(reason: string) {
+		if (this.prepareNextAbort) {
+			this.prepareNextAbort.abort();
+			this.prepareNextAbort = null;
+		}
+		if (!this.preparedNext) {
+			return;
+		}
+		const prepared = this.preparedNext;
+		prepared.audio.pause();
+		prepared.audio.currentTime = 0;
+		prepared.audio.src = '';
+		this.setDeckOutput(prepared.audio, 0, true);
+		this.preparedNext = null;
+		if (audioTelemetry.enabled) {
+			audioTelemetry.logEvent('prepare-next-clear', createSnapshot(this.state, this.audio), {
+				reason,
+				trackId: prepared.track.id
+			});
+		}
+	}
+
+	private resolvePreparedNext(
+		nextIndex: number,
+		nextTrack: PlayableTrack
+	): PreparedCrossfadeTrack | null {
+		if (!this.preparedNext) {
+			return null;
+		}
+		const prepared = this.preparedNext;
+		const targetId = isSonglinkTrack(nextTrack)
+			? nextTrack.tidalId ?? null
+			: (nextTrack as Track).id;
+		if (!targetId || prepared.track.id !== targetId || prepared.index !== nextIndex) {
+			return null;
+		}
+		this.preparedNext = null;
+		if (this.prepareNextAbort) {
+			this.prepareNextAbort.abort();
+			this.prepareNextAbort = null;
+		}
+		return {
+			nextTrack: prepared.track,
+			nextPreferredQuality: prepared.preferredQuality,
+			nextAudio: prepared.audio,
+			nextRealAudio: prepared.realAudio,
+			nextStreamMeta: prepared.streamMeta
+		};
+	}
+
+	private async prepareNextTrack(trigger: string) {
+		if (this.destroyed || this.useMock) {
+			return;
+		}
+		if (this.crossfade || this.crossfadePreparing) {
+			return;
+		}
+		const nextIndex = this.getUpcomingIndices(1)[0];
+		const nextTrack = Number.isFinite(nextIndex) ? this.state.queue[nextIndex] : null;
+		if (!nextTrack) {
+			this.clearPreparedNext('no-next');
+			return;
+		}
+		if (this.preparedNext) {
+			const preparedId = this.preparedNext.track.id;
+			const targetId = isSonglinkTrack(nextTrack)
+				? nextTrack.tidalId ?? null
+				: (nextTrack as Track).id;
+			if (targetId && preparedId === targetId && this.preparedNext.index === nextIndex) {
+				return;
+			}
+		}
+		this.clearPreparedNext('refresh');
+		const token = ++this.prepareNextToken;
+		const controller = new AbortController();
+		this.prepareNextAbort = controller;
+		this.advanceTransition('PREPARE', trigger);
+		if (audioTelemetry.enabled) {
+			audioTelemetry.logEvent('prepare-next-start', createSnapshot(this.state, this.audio), {
+				trigger,
+				nextIndex,
+				...this.resolvePlatformDetail()
+			});
+		}
+		let resolvedTrack: Track;
+		let wasSonglink = false;
+		let sourceId = nextTrack.id;
+		try {
+			const resolved = await this.resolvePlayableTrack(nextTrack);
+			resolvedTrack = resolved.track;
+			wasSonglink = resolved.wasSonglink;
+			sourceId = resolved.sourceId;
+		} catch (error) {
+			if (audioTelemetry.enabled) {
+				audioTelemetry.logEvent('prepare-next-fail', createSnapshot(this.state, this.audio), {
+					trigger,
+					message: error instanceof Error ? error.message : String(error)
+				});
+			}
+			this.advanceTransition('PLAY', 'prepare-next-fail');
+			return;
+		}
+		if (token !== this.prepareNextToken) {
+			return;
+		}
+		if (wasSonglink) {
+			this.replaceResolvedTrack(sourceId, resolvedTrack);
+		}
+		const preferred = this.resolveQualityForPrefetch(resolvedTrack);
+		const effectiveQuality = this.normalizeQuality(resolvedTrack, preferred);
+		if (HI_RES_QUALITIES.has(effectiveQuality)) {
+			this.clearPreparedNext('hires');
+			this.advanceTransition('PLAY', 'prepare-next-skip');
+			return;
+		}
+		let candidate: StreamCandidate | null = null;
+		candidate = await this.resolveStreamCandidate(resolvedTrack, effectiveQuality, {
+			allowCache: true,
+			attempt: 1
+		});
+		if (!candidate || token !== this.prepareNextToken) {
+			this.clearPreparedNext('resolve-failed');
+			this.advanceTransition('PLAY', 'prepare-next-fail');
+			return;
+		}
+		if (!this.useMock) {
+			streamCache.setValidated({
+				trackId: resolvedTrack.id,
+				quality: candidate.quality,
+				url: candidate.url,
+				replayGain: candidate.replayGain ?? null,
+				sampleRate: candidate.sampleRate ?? null,
+				bitDepth: candidate.bitDepth ?? null,
+				fetchedAt: candidate.resolvedAt
+			});
+		}
+		if (this.shouldPrefetch({ allowSlow: true, ignoreGuard: true })) {
+			await this.warmStreamUrl(
+				getProxiedUrl(candidate.url),
+				controller.signal,
+				resolvedTrack.id,
+				candidate.quality
+			);
+		}
+		if (controller.signal.aborted || token !== this.prepareNextToken) {
+			return;
+		}
+		const { audio: nextAudio, realAudio: nextRealAudio } = this.getInactiveAudio();
+		nextAudio.pause();
+		nextAudio.currentTime = 0;
+		nextAudio.src = getProxiedUrl(candidate.url);
+		nextAudio.load();
+		this.setDeckOutput(nextAudio, 0, true);
+		const ready = await this.waitForAudioReady(
+			nextAudio,
+			() => token === this.prepareNextToken,
+			CROSSFADE_READY_TIMEOUT_MS,
+			controller.signal
+		);
+		if (!ready || token !== this.prepareNextToken) {
+			nextAudio.pause();
+			nextAudio.currentTime = 0;
+			nextAudio.src = '';
+			this.clearPreparedNext('ready-failed');
+			this.advanceTransition('PLAY', 'prepare-next-fail');
+			return;
+		}
+
+		this.preparedNext = {
+			index: nextIndex,
+			track: resolvedTrack,
+			preferredQuality: preferred,
+			audio: nextAudio,
+			realAudio: nextRealAudio,
+			streamMeta: { ...candidate, trackId: resolvedTrack.id },
+			preparedAt: Date.now()
+		};
+		if (audioTelemetry.enabled) {
+			audioTelemetry.logEvent('prepare-next-ready', createSnapshot(this.state, this.audio), {
+				trigger,
+				nextIndex,
+				trackId: resolvedTrack.id
+			});
+		}
+		this.advanceTransition('PLAY', 'prepare-next-ready');
+	}
+
 	private maybeStartCrossfade(currentTime: number) {
 		if (this.crossfade || this.crossfadePreparing) {
 			return;
 		}
-		if (this.state.status !== 'playing') {
+		const blocked = this.isCrossfadeSuppressed();
+		if (blocked) {
 			return;
 		}
-		if (this.state.repeatMode === 'one') {
-			return;
-		}
-		const seconds = this.normalizeCrossfadeSeconds(this.state.crossfadeSeconds);
-		if (seconds <= 0) {
-			return;
-		}
-		if (hiResQualities.has(this.state.activeQuality ?? 'LOSSLESS')) {
+		if (this.audio.readyState < 2 || this.audio.seeking) {
 			return;
 		}
 		const duration = this.audio.duration;
-		if (!Number.isFinite(duration) || duration <= 0) {
+		const nextIndex = this.getUpcomingIndices(1)[0];
+		const nextTrack = Number.isFinite(nextIndex) ? this.state.queue[nextIndex] : null;
+		const shouldCrossfade = shouldStartCrossfade({
+			status: this.state.status,
+			repeatMode: this.state.repeatMode,
+			crossfadeSeconds: this.state.crossfadeSeconds,
+			activeQuality: this.state.activeQuality ?? this.state.quality ?? 'LOSSLESS',
+			duration,
+			currentTime,
+			hasNextTrack: Boolean(nextTrack),
+			blocked
+		});
+		if (!shouldCrossfade) {
 			return;
 		}
-		const remaining = duration - currentTime;
-		if (!Number.isFinite(remaining) || remaining > seconds || remaining <= 0) {
+		const seekable = this.audio.seekable;
+		if (seekable && seekable.length > 0) {
+			const seekableEnd = seekable.end(seekable.length - 1);
+			if (!Number.isFinite(seekableEnd) || seekableEnd <= 0) {
+				return;
+			}
+		}
+		const seconds = normalizeCrossfadeSeconds(this.state.crossfadeSeconds);
+		if (!nextTrack || !Number.isFinite(nextIndex)) {
 			return;
 		}
 		const nowMs = Date.now();
@@ -1987,14 +2494,6 @@ export class AudioController {
 			this.lastCrossfadeTrackId === currentId &&
 			nowMs - this.lastCrossfadeAttemptAt < 2000
 		) {
-			return;
-		}
-		const nextIndex = this.getUpcomingIndices(1)[0];
-		if (!Number.isFinite(nextIndex)) {
-			return;
-		}
-		const nextTrack = this.state.queue[nextIndex];
-		if (!nextTrack) {
 			return;
 		}
 		if (currentId) {
@@ -2036,14 +2535,16 @@ export class AudioController {
 			allowRetry: true,
 			allowSlow: true
 		});
+		void this.prepareNextTrack('progress-50');
 	}
 
-	private async waitForCrossfadeReady(
+	private async waitForAudioReady(
 		audio: AudioElementLike,
-		token: number,
-		timeoutMs: number = CROSSFADE_READY_TIMEOUT_MS
+		isValid: () => boolean,
+		timeoutMs: number = CROSSFADE_READY_TIMEOUT_MS,
+		signal?: AbortSignal
 	): Promise<boolean> {
-		if (token !== this.crossfadeToken) {
+		if (!isValid()) {
 			return false;
 		}
 		if (audio.readyState >= 2) {
@@ -2059,28 +2560,27 @@ export class AudioController {
 				audio.removeEventListener('canplay', handleReady);
 				audio.removeEventListener('loadedmetadata', handleReady);
 				audio.removeEventListener('error', handleError);
+				signal?.removeEventListener('abort', handleAbort);
 				clearTimeout(timeoutId);
-				resolve(result && token === this.crossfadeToken);
+				resolve(result && isValid());
 			};
 			const handleReady = () => finish(true);
 			const handleError = () => finish(false);
+			const handleAbort = () => finish(false);
 			const timeoutId = setTimeout(() => finish(false), timeoutMs);
 			audio.addEventListener('canplay', handleReady);
 			audio.addEventListener('loadedmetadata', handleReady);
 			audio.addEventListener('error', handleError);
+			if (signal) {
+				signal.addEventListener('abort', handleAbort, { once: true });
+			}
 		});
 	}
 
 	private async prepareCrossfadeTrack(
 		nextTrack: PlayableTrack,
 		token: number
-	): Promise<{
-		nextTrack: Track;
-		nextPreferredQuality: AudioQuality;
-		nextAudio: AudioElementLike;
-		nextRealAudio: HTMLAudioElement | null;
-		nextStreamMeta: ActiveStreamMeta;
-	} | null> {
+	): Promise<PreparedCrossfadeTrack | null> {
 		let resolvedTrack: Track;
 		let wasSonglink = false;
 		let sourceId = nextTrack.id;
@@ -2100,7 +2600,7 @@ export class AudioController {
 		}
 		const preferred = this.resolveQualityForPrefetch(resolvedTrack);
 		const effectiveQuality = this.normalizeQuality(resolvedTrack, preferred);
-		if (hiResQualities.has(effectiveQuality)) {
+		if (HI_RES_QUALITIES.has(effectiveQuality)) {
 			return null;
 		}
 
@@ -2136,7 +2636,11 @@ export class AudioController {
 		nextAudio.src = getProxiedUrl(candidate.url);
 		nextAudio.load();
 
-		const ready = await this.waitForCrossfadeReady(nextAudio, token);
+		const ready = await this.waitForAudioReady(
+			nextAudio,
+			() => token === this.crossfadeToken,
+			CROSSFADE_READY_TIMEOUT_MS
+		);
 		if (!ready || token !== this.crossfadeToken) {
 			cleanup();
 			return null;
@@ -2146,6 +2650,17 @@ export class AudioController {
 			...candidate,
 			trackId: resolvedTrack.id
 		};
+		if (!this.useMock) {
+			streamCache.setValidated({
+				trackId: resolvedTrack.id,
+				quality: candidate.quality,
+				url: candidate.url,
+				replayGain: candidate.replayGain ?? null,
+				sampleRate: candidate.sampleRate ?? null,
+				bitDepth: candidate.bitDepth ?? null,
+				fetchedAt: candidate.resolvedAt
+			});
+		}
 
 		return {
 			nextTrack: resolvedTrack,
@@ -2163,10 +2678,14 @@ export class AudioController {
 		if (this.destroyed) {
 			return;
 		}
+		this.ensureAudioContext('crossfade');
+		await this.resumeAudioContext('crossfade');
 		this.crossfadePreparing = true;
 		const token = ++this.crossfadeToken;
 		try {
-			const prepared = await this.prepareCrossfadeTrack(nextTrack, token);
+			const prepared =
+				this.resolvePreparedNext(nextIndex, nextTrack) ??
+				(await this.prepareCrossfadeTrack(nextTrack, token));
 			if (!prepared || token !== this.crossfadeToken) {
 				return;
 			}
@@ -2177,14 +2696,19 @@ export class AudioController {
 				nextTrack: resolvedTrack,
 				nextPreferredQuality
 			} = prepared;
-			nextAudio.volume = 0;
-			nextAudio.muted = this.state.muted;
+			this.setDeckOutput(nextAudio, 0, this.state.muted);
 			try {
 				await nextAudio.play();
-			} catch {
+			} catch (error) {
 				nextAudio.pause();
 				nextAudio.currentTime = 0;
 				nextAudio.src = '';
+				if (audioTelemetry.enabled) {
+					audioTelemetry.logEvent('crossfade-play-blocked', createSnapshot(this.state, this.audio), {
+						message: error instanceof Error ? error.message : String(error),
+						...this.resolvePlatformDetail()
+					});
+				}
 				return;
 			}
 			if (token !== this.crossfadeToken) {
@@ -2209,7 +2733,24 @@ export class AudioController {
 				nextReplayGain: nextStreamMeta.replayGain ?? null,
 				rafId: null
 			};
+			this.advanceTransition('FADE_START', 'crossfade-start');
 			this.applyVolume();
+			if (audioTelemetry.enabled) {
+				const currentId = this.state.currentTrack
+					? isSonglinkTrack(this.state.currentTrack)
+						? this.state.currentTrack.tidalId ?? null
+						: this.state.currentTrack.id
+					: null;
+				audioTelemetry.logEvent('crossfade-start', createSnapshot(this.state, this.audio), {
+					fromTrackId: currentId,
+					toTrackId: resolvedTrack.id,
+					nextIndex,
+					durationSec,
+					secondsRequested: seconds,
+					contextState: this.audioContext?.state ?? 'none',
+					...this.resolvePlatformDetail()
+				});
+			}
 			this.tickCrossfade(token);
 		} finally {
 			if (token === this.crossfadeToken) {
@@ -2247,6 +2788,11 @@ export class AudioController {
 		if (!state || token !== this.crossfadeToken) {
 			return;
 		}
+		const previousId = this.state.currentTrack
+			? isSonglinkTrack(this.state.currentTrack)
+				? this.state.currentTrack.tidalId ?? null
+				: this.state.currentTrack.id
+			: null;
 		if (state.rafId) {
 			if (typeof cancelAnimationFrame === 'function') {
 				cancelAnimationFrame(state.rafId);
@@ -2309,7 +2855,18 @@ export class AudioController {
 			allowRetry: true,
 			allowSlow: true
 		});
+		this.advanceTransition('FADE_COMPLETE', 'crossfade-complete');
+		void this.prepareNextTrack('crossfade-complete');
 		this.applyVolume();
+		if (audioTelemetry.enabled) {
+			audioTelemetry.logEvent('crossfade-complete', createSnapshot(this.state, this.audio), {
+				fromTrackId: previousId,
+				toTrackId: state.nextTrack.id,
+				durationSec: state.durationSec,
+				contextState: this.audioContext?.state ?? 'none',
+				...this.resolvePlatformDetail()
+			});
+		}
 		this.crossfade = null;
 	}
 
@@ -2320,6 +2877,11 @@ export class AudioController {
 		this.crossfadeToken += 1;
 		this.crossfadePreparing = false;
 		const state = this.crossfade;
+		const fromTrackId = this.state.currentTrack
+			? isSonglinkTrack(this.state.currentTrack)
+				? this.state.currentTrack.tidalId ?? null
+				: this.state.currentTrack.id
+			: null;
 		if (state?.rafId) {
 			if (typeof cancelAnimationFrame === 'function') {
 				cancelAnimationFrame(state.rafId);
@@ -2331,11 +2893,20 @@ export class AudioController {
 			state.nextAudio.pause();
 			state.nextAudio.currentTime = 0;
 			state.nextAudio.src = '';
+			this.setDeckOutput(state.nextAudio, 0, true);
 		}
 		this.crossfade = null;
+		this.advanceTransition('FADE_CANCEL', reason);
 		this.applyVolume();
 		if (audioTelemetry.enabled) {
-			audioTelemetry.logEvent('crossfade-cancel', createSnapshot(this.state, this.audio), { reason });
+			audioTelemetry.logEvent('crossfade-cancel', createSnapshot(this.state, this.audio), {
+				reason,
+				fromTrackId,
+				toTrackId: state?.nextTrack?.id ?? null,
+				progress: state?.progress ?? null,
+				contextState: this.audioContext?.state ?? 'none',
+				...this.resolvePlatformDetail()
+			});
 		}
 	}
 
@@ -2385,6 +2956,8 @@ export class AudioController {
 		this.pendingPlay = true;
 		this.logCommand('play', { reason });
 		try {
+			this.ensureAudioContext('play');
+			await this.resumeAudioContext('play');
 			await this.audio.play();
 			this.unlocked = true;
 			this.pendingPlay = false;
@@ -2553,6 +3126,7 @@ export class AudioController {
 	setQueue(queue: PlayableTrack[], startIndex = 0) {
 		this.scheduleCommand('setQueue', () => {
 			this.cancelCrossfade('set-queue');
+			this.clearPreparedNext('set-queue');
 			const hasTracks = queue.length > 0;
 			const clampedIndex = hasTracks
 				? Math.min(Math.max(startIndex, 0), queue.length - 1)
@@ -2579,6 +3153,7 @@ export class AudioController {
 	}
 
 	play(reason = 'user') {
+		this.registerUserGesture(reason);
 		this.scheduleCommand('playRequest', () => {
 			if (!this.state.currentTrack && this.state.queue.length > 0) {
 				const nextTrack = this.state.queue[0]!;
@@ -2607,6 +3182,7 @@ export class AudioController {
 			this.logCommand('pause', { reason });
 			this.audio.pause();
 			this.setStatus('paused', 'pause-request');
+			this.advanceTransition('STOP', reason);
 			this.loadExpectPlay = false;
 			this.resolveLoadOutcomeIfPending('ready', { event: 'pause-request' });
 		});
@@ -2621,8 +3197,11 @@ export class AudioController {
 	}
 
 	playQueue(queue: PlayableTrack[], startIndex = 0, reason = 'play-queue') {
+		this.registerUserGesture(reason);
 		this.scheduleCommand('playQueue', () => {
 			this.cancelCrossfade('play-queue');
+			this.clearPreparedNext('play-queue');
+			this.resetManualVolumes(reason);
 			const hasTracks = queue.length > 0;
 			const clampedIndex = hasTracks
 				? Math.min(Math.max(startIndex, 0), queue.length - 1)
@@ -2640,6 +3219,13 @@ export class AudioController {
 			this.updateMediaSessionPlaybackState();
 			this.pendingPlay = true;
 			this.logCommand('playQueue', { size: queue.length, index: clampedIndex, reason });
+			if (audioTelemetry.enabled) {
+				audioTelemetry.logEvent('manual-play', createSnapshot(this.state, this.audio), {
+					reason,
+					index: clampedIndex,
+					source: 'play-queue'
+				});
+			}
 			if (!nextTrack) {
 				this.pendingPlay = false;
 				this.setStatus('idle', 'queue-empty');
@@ -2654,13 +3240,25 @@ export class AudioController {
 	}
 
 	playAtIndex(index: number, options?: { reason?: string; shouldPlay?: boolean }) {
+		const reason = options?.reason ?? 'index';
+		this.registerUserGesture(reason);
 		this.scheduleCommand('playAtIndex', () => {
 			this.cancelCrossfade('play-at-index');
+			this.recordManualSkip(reason);
+			this.clearPreparedNext(reason);
+			this.resetManualVolumes(reason);
 			if (index < 0 || index >= this.state.queue.length) {
 				return;
 			}
 			const nextTrack = this.state.queue[index] ?? null;
-			this.logCommand('playAtIndex', { index, reason: options?.reason ?? 'index' });
+			this.logCommand('playAtIndex', { index, reason });
+			if (audioTelemetry.enabled) {
+				audioTelemetry.logEvent('manual-play', createSnapshot(this.state, this.audio), {
+					reason,
+					index,
+					source: 'play-at-index'
+				});
+			}
 			this.dispatch({ type: 'SET_TRACK', track: nextTrack, queueIndex: index });
 			this.resetShuffle();
 			this.mediaSession.refreshHandlers();
@@ -2680,8 +3278,12 @@ export class AudioController {
 	}
 
 	next(reason = 'user') {
+		this.registerUserGesture(reason);
 		this.scheduleCommand('next', () => {
 			this.cancelCrossfade('next');
+			this.recordManualSkip(reason);
+			this.clearPreparedNext(reason);
+			this.resetManualVolumes(reason);
 			const wasPlaying = this.state.isPlaying;
 			const nextIndex = this.getNextIndex();
 			this.logCommand('next', { reason, nextIndex });
@@ -2694,8 +3296,12 @@ export class AudioController {
 	}
 
 	previous(reason = 'user') {
+		this.registerUserGesture(reason);
 		this.scheduleCommand('previous', () => {
 			this.cancelCrossfade('previous');
+			this.recordManualSkip(reason);
+			this.clearPreparedNext(reason);
+			this.resetManualVolumes(reason);
 			const wasPlaying = this.state.isPlaying;
 			const currentTime = this.audio.currentTime ?? 0;
 			this.logCommand('previous', { reason, currentTime });
@@ -2713,14 +3319,18 @@ export class AudioController {
 	}
 
 	seekTo(seconds: number, reason = 'user') {
+		this.registerUserGesture(reason);
 		this.scheduleCommand('seek', () => {
 			this.lastSeekRequest = { time: seconds, reason, at: Date.now() };
 			this.cancelCrossfade('seek');
+			this.recordManualSkip(reason);
+			this.clearPreparedNext(reason);
 			this.performSeek(seconds, reason);
 		});
 	}
 
 	setVolume(volume: number) {
+		this.registerUserGesture('set-volume');
 		const nextVolume = clamp(volume, 0, 1);
 		this.logCommand('setVolume', { volume: nextVolume });
 		this.dispatch({ type: 'SET_VOLUME', volume: nextVolume });
@@ -2728,6 +3338,7 @@ export class AudioController {
 	}
 
 	setMuted(muted: boolean) {
+		this.registerUserGesture('set-muted');
 		this.logCommand('setMuted', { muted });
 		this.dispatch({ type: 'SET_MUTED', muted });
 		this.applyVolume();
@@ -2735,7 +3346,7 @@ export class AudioController {
 
 	setCrossfadeSeconds(seconds: number) {
 		this.scheduleCommand('setCrossfade', () => {
-			const normalized = this.normalizeCrossfadeSeconds(seconds);
+			const normalized = normalizeCrossfadeSeconds(seconds);
 			this.logCommand('setCrossfade', { seconds: normalized });
 			this.dispatch({ type: 'SET_CROSSFADE', seconds: normalized });
 			if (normalized <= 0) {
@@ -2747,6 +3358,7 @@ export class AudioController {
 	setQuality(quality: AudioQuality, source: 'auto' | 'manual' = 'manual') {
 		this.scheduleCommand('setQuality', () => {
 			this.cancelCrossfade('quality-change');
+			this.clearPreparedNext('quality-change');
 			this.logCommand('setQuality', { quality, source });
 			this.dispatch({ type: 'SET_QUALITY', quality, source });
 			if (source === 'manual') {
@@ -2767,6 +3379,7 @@ export class AudioController {
 
 	setRepeatMode(repeatMode: RepeatMode) {
 		this.cancelCrossfade('repeat-mode');
+		this.clearPreparedNext('repeat-mode');
 		this.logCommand('setRepeatMode', { repeatMode });
 		this.dispatch({ type: 'SET_REPEAT', repeatMode });
 	}
@@ -2783,6 +3396,7 @@ export class AudioController {
 
 	toggleShuffle() {
 		this.cancelCrossfade('shuffle');
+		this.clearPreparedNext('shuffle');
 		this.logCommand('toggleShuffle', { enabled: !this.state.shuffleEnabled });
 		this.dispatch({ type: 'SET_SHUFFLE', enabled: !this.state.shuffleEnabled });
 		this.resetShuffle();
@@ -2791,6 +3405,7 @@ export class AudioController {
 
 	setShuffleSeed(seed: number | null) {
 		this.cancelCrossfade('shuffle-seed');
+		this.clearPreparedNext('shuffle-seed');
 		this.random = seed === null ? Math.random : createSeededRng(seed);
 		this.logCommand('setShuffleSeed', { seed });
 		this.resetShuffle();
@@ -2799,6 +3414,7 @@ export class AudioController {
 	replaceQueueItem(index: number, track: PlayableTrack) {
 		this.scheduleCommand('replaceQueueItem', () => {
 			this.cancelCrossfade('replace-queue-item');
+			this.clearPreparedNext('replace-queue-item');
 			if (index < 0 || index >= this.state.queue.length) {
 				return;
 			}
@@ -2814,6 +3430,7 @@ export class AudioController {
 	enqueue(track: PlayableTrack) {
 		this.scheduleCommand('enqueue', () => {
 			this.cancelCrossfade('enqueue');
+			this.clearPreparedNext('enqueue');
 			this.logCommand('enqueue', { trackId: track.id });
 			const queue = this.state.queue.slice();
 			queue.push(track);
@@ -2838,6 +3455,7 @@ export class AudioController {
 	enqueueNext(track: PlayableTrack) {
 		this.scheduleCommand('enqueueNext', () => {
 			this.cancelCrossfade('enqueue-next');
+			this.clearPreparedNext('enqueue-next');
 			this.logCommand('enqueueNext', { trackId: track.id });
 			const queue = this.state.queue.slice();
 			this.mediaSession.refreshHandlers();
@@ -2863,6 +3481,7 @@ export class AudioController {
 	removeFromQueue(index: number) {
 		this.scheduleCommand('removeFromQueue', () => {
 			this.cancelCrossfade('remove-from-queue');
+			this.clearPreparedNext('remove-from-queue');
 			if (index < 0 || index >= this.state.queue.length) {
 				return;
 			}
@@ -2901,6 +3520,7 @@ export class AudioController {
 	clearQueue() {
 		this.scheduleCommand('clearQueue', () => {
 			this.cancelCrossfade('clear-queue');
+			this.clearPreparedNext('clear-queue');
 			this.logCommand('clearQueue');
 			this.dispatch({ type: 'SET_QUEUE', queue: [], queueIndex: -1, currentTrack: null });
 			this.mediaSession.refreshHandlers();
@@ -2918,6 +3538,7 @@ export class AudioController {
 	reset() {
 		this.scheduleCommand('reset', () => {
 			this.cancelCrossfade('reset');
+			this.clearPreparedNext('reset');
 			this.logCommand('reset');
 			const prefs = get(userPreferencesStore);
 			const base = {
@@ -2951,6 +3572,7 @@ export class AudioController {
 			this.recentTracks = [];
 			this.lastCrossfadeAttemptAt = 0;
 			this.lastCrossfadeTrackId = null;
+			this.transitionState = 'IDLE';
 			this.setStatus('idle', 'reset');
 		});
 	}
@@ -2958,6 +3580,7 @@ export class AudioController {
 	destroy() {
 		this.destroyed = true;
 		this.cancelCrossfade('destroy');
+		this.clearPreparedNext('destroy');
 		this.cancelLoadOutcome('destroy');
 		this.clearLoadTimers();
 		if (this.prefetchAbort) {
@@ -2974,5 +3597,21 @@ export class AudioController {
 		if (this.realAudioSecondary && this.realAudioSecondary.parentElement) {
 			this.realAudioSecondary.parentElement.removeChild(this.realAudioSecondary);
 		}
+		if (this.audioContext) {
+			try {
+				this.primarySource?.disconnect();
+				this.secondarySource?.disconnect();
+				this.primaryGain?.disconnect();
+				this.secondaryGain?.disconnect();
+			} catch {
+				// ignore disconnect errors
+			}
+			void this.audioContext.close();
+		}
+		this.audioContext = null;
+		this.primarySource = null;
+		this.secondarySource = null;
+		this.primaryGain = null;
+		this.secondaryGain = null;
 	}
 }

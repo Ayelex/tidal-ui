@@ -6,6 +6,7 @@ export interface AudioElementLike {
 	duration: number;
 	paused: boolean;
 	ended?: boolean;
+	seeking?: boolean;
 	readyState: number;
 	networkState: number;
 	error?: MediaError | null;

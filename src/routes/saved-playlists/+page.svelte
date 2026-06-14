@@ -269,7 +269,7 @@
 		const latest = $libraryStore.spotifyPlaylists.find((item) => item.id === playlist.id);
 		const sourceTracks = latest?.tracks ?? playlist.tracks;
 		const total = sourceTracks.length;
-		const results: Array<Track | null> = Array.from({ length: total }).fill(null);
+		const results: Array<Track | null> = Array.from({ length: total }, () => null);
 		let completed = 0;
 		let index = 0;
 		const concurrency = Math.min(SPOTIFY_LIKE_CONCURRENCY, total);

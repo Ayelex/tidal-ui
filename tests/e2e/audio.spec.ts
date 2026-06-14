@@ -260,3 +260,42 @@ test('shuffle order is deterministic with a seed', async ({ page }) => {
 	});
 	expect(secondShuffleId).toBe(tracks[expectedOrder[1]!]!.id);
 });
+
+test('crossfade transitions and manual cancel are tracked', async ({ page }) => {
+	await page.goto('/?audioMock=1');
+	await page.waitForFunction(() => Boolean((window as unknown as { __audioDebug?: unknown }).__audioDebug));
+
+	const tracks = [makeTrack(201, 'Fade A', 6), makeTrack(202, 'Fade B', 6)];
+
+	await page.evaluate((queue) => {
+		const debug = (window as unknown as { __audioDebug: any }).__audioDebug;
+		debug.setQueue(queue, 0);
+		debug.setCrossfadeSeconds(2);
+		debug.play();
+	}, tracks);
+
+	await page.waitForFunction(() => {
+		const debug = (window as unknown as { __audioDebug: any }).__audioDebug;
+		return debug.getTransitionState() === 'PLAYING';
+	});
+
+	await page.evaluate(() => {
+		const debug = (window as unknown as { __audioDebug: any }).__audioDebug;
+		debug.seekTo(5);
+	});
+
+	await page.waitForFunction(() => {
+		const debug = (window as unknown as { __audioDebug: any }).__audioDebug;
+		return debug.getTransitionState() === 'FADING' || debug.getState().queueIndex === 1;
+	});
+
+	await page.evaluate(() => {
+		const debug = (window as unknown as { __audioDebug: any }).__audioDebug;
+		debug.next();
+	});
+
+	await page.waitForFunction(() => {
+		const debug = (window as unknown as { __audioDebug: any }).__audioDebug;
+		return debug.getTransitionState() !== 'FADING';
+	});
+});

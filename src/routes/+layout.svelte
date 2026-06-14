@@ -17,6 +17,7 @@
 	import { formatArtists } from '$lib/utils';
 	import { navigating, page } from '$app/stores';
 	import { goto } from '$app/navigation';
+	import { dev } from '$app/environment';
 	import JSZip from 'jszip';
 	import {
 		Archive,
@@ -443,7 +444,7 @@
 
 		let unsubscribePlayer: (() => void) | null = null;
 
-		if ('serviceWorker' in navigator) {
+		if (!dev && 'serviceWorker' in navigator) {
 			const registerServiceWorker = async () => {
 				try {
 					const registration = await navigator.serviceWorker.register('/service-worker.js');
@@ -531,8 +532,8 @@
 <svelte:head>
 	<title>{pageTitle}</title>
 	<link rel="icon" href={favicon} />
-	<link rel="manifest" href="/manifest.webmanifest" />
-	<link rel="icon" href="/icons/icon.svg" type="image/svg+xml" />
+	<link rel="manifest" href="/site.webmanifest" />
+	<link rel="icon" href="/icons/favicon.svg" type="image/svg+xml" />
 	<meta name="theme-color" content="#140608" />
 	<meta name="apple-mobile-web-app-capable" content="yes" />
 	<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />

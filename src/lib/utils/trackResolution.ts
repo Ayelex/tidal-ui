@@ -401,7 +401,7 @@ const resolveTidalFromSource = async (
 		}
 	}
 
-	const run = (async () => {
+	const run: Promise<ResolveResult> = (async () => {
 		let tidalId = options.existingTidalId ?? null;
 		let linkUrl = options.existingLinkUrl ?? undefined;
 		let thumbnailUrl = options.existingThumbnailUrl ?? undefined;

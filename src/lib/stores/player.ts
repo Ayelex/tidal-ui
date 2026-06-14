@@ -64,7 +64,8 @@ if (browser) {
 			toggleShuffle: () => controller?.toggleShuffle(),
 			setShuffleSeed: (seed: number | null) => controller?.setShuffleSeed(seed),
 			setCrossfadeSeconds: (seconds: number) => controller?.setCrossfadeSeconds(seconds),
-			getState: () => controller?.getState()
+			getState: () => controller?.getState(),
+			getTransitionState: () => controller?.getTransitionState()
 		};
 	}
 }

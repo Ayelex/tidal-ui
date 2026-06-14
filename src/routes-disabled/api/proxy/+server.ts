@@ -1,6 +1,6 @@
 import { env } from '$env/dynamic/private';
 import type Redis from 'ioredis';
-import type { RequestHandler } from './$types';
+import type { RequestHandler } from '@sveltejs/kit';
 import { isProxyTarget } from '$lib/config';
 import { getRedisClient } from '$lib/server/redis';
 
